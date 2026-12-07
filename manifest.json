@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.dcoffline.cliamp-deck",
+  "name": "Cliamp Deck",
+  "version": "1.0.0",
+  "author": "Eric Hemati",
+  "license": "MIT",
+  "description": "Compact bar icon with a dropdown control panel and browser for Spotify, YouTube Music, and Internet Radio via cliamp.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Cliamp Deck",
+    "description": "Compact icon with dropdown controls and browser for Spotify, YouTube Music, and Internet Radio.",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "radioPresets": "Jazz, Lofi, Rock, Electronic, News",
+      "cliampPath": ""
+    },
+    "schema": [
+      {
+        "key": "radioPresets",
+        "type": "string",
+        "label": "Radio discovery presets",
+        "description": "Comma-separated quick-search tags or cities shown on the Radio tab (up to 8).",
+        "defaultValue": "Jazz, Lofi, Rock, Electronic, News"
+      },
+      {
+        "key": "cliampPath",
+        "type": "path",
+        "label": "Path to cliamp",
+        "description": "Leave empty to use cliamp from PATH.",
+        "defaultValue": ""
+      }
+    ]
+  }
+}
