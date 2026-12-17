@@ -38,6 +38,13 @@ function parseRadioPresets(raw, topLabel) {
   return out
 }
 
+function normalizeRepeat(raw) {
+  var s = String(raw || "off").trim().toLowerCase()
+  if (s === "one") return "One"
+  if (s === "all") return "All"
+  return "Off"
+}
+
 function defaultSnapshot() {
   return {
     connected: false,
@@ -67,17 +74,25 @@ function parseSnapshotObject(snap) {
   var out = defaultSnapshot()
   if (!snap || typeof snap !== "object") return out
   out.connected = true
-  out.playbackState = String(snap.state || "stopped")
-  out.seekable = snap.seekable === true
-  out.position = isFinite(Number(snap.position)) ? Math.max(0, Number(snap.position)) : 0
-  out.duration = isFinite(Number(snap.duration)) ? Math.max(0, Number(snap.duration)) : 0
-  out.volumeDb = isFinite(Number(snap.volume)) ? Number(snap.volume) : 0
-  out.shuffle = snap.shuffle === true
-  out.repeat = String(snap.repeat || "Off")
-  out.index = isFinite(Number(snap.index)) ? Number(snap.index) : -1
-  out.total = isFinite(Number(snap.total)) ? Number(snap.total) : 0
+
+  // Support both cliamp v3 nested state ({ player, queue, settings, track })
+  // and legacy cliamp v2 flat snapshot ({ state, position, volume, ... }).
+  var player = (snap.player && typeof snap.player === "object") ? snap.player : snap
+  var queue = (snap.queue && typeof snap.queue === "object") ? snap.queue : snap
+  var settings = (snap.settings && typeof snap.settings === "object") ? snap.settings : snap
+
+  out.playbackState = String(player.state || "stopped")
+  out.seekable = player.seekable === true
+  out.position = isFinite(Number(player.position)) ? Math.max(0, Number(player.position)) : 0
+  out.duration = isFinite(Number(player.duration)) ? Math.max(0, Number(player.duration)) : 0
+  out.volumeDb = isFinite(Number(settings.volume)) ? Number(settings.volume) : 0
+  out.shuffle = queue.shuffle === true
+  out.repeat = normalizeRepeat(queue.repeat)
+  out.index = isFinite(Number(queue.index)) ? Number(queue.index) : -1
+  var queueTotal = queue.length !== undefined ? queue.length : queue.total
+  out.total = isFinite(Number(queueTotal)) ? Number(queueTotal) : 0
   out.playlist = cleanText(snap.playlist || "", 80)
-  out.streamError = cleanText(snap.stream_error || "", 140)
+  out.streamError = cleanText(player.error || snap.stream_error || "", 140)
 
   var track = snap.track || snap.logical_track
   if (track && typeof track === "object") {
@@ -87,10 +102,11 @@ function parseSnapshotObject(snap) {
     out.album = cleanText(track.album || "", 100)
     out.path = String(track.path || "")
     out.isStream = track.stream === true
-    out.realtime = track.realtime === true
-    out.bookmarked = track.bookmark === true
-    if (out.duration <= 0 && isFinite(Number(track.duration_secs))) {
-      out.duration = Math.max(0, Number(track.duration_secs))
+    out.realtime = track.live === true || track.realtime === true
+    out.bookmarked = track.favorite === true || track.bookmark === true
+    var trackDur = track.duration !== undefined ? track.duration : track.duration_secs
+    if (out.duration <= 0 && isFinite(Number(trackDur))) {
+      out.duration = Math.max(0, Number(trackDur))
     }
     if (!out.artist && track.provider_meta && track.provider_meta["radio.name"]) {
       out.artist = cleanText(track.provider_meta["radio.name"], 100)
@@ -102,7 +118,16 @@ function parseSnapshotObject(snap) {
 function parseStateResponse(raw) {
   try {
     var obj = JSON.parse(String(raw || ""))
-    if (!obj || obj.ok !== true) return null
+    if (!obj || typeof obj !== "object") return null
+    // cliamp v3 returns the state object directly (or nested under obj.state)
+    if (obj.state && typeof obj.state === "object" && obj.state.player) {
+      return parseSnapshotObject(obj.state)
+    }
+    if (obj.player && typeof obj.player === "object") {
+      return parseSnapshotObject(obj)
+    }
+    // legacy cliamp v2 envelope
+    if (obj.ok !== true) return null
     if (obj.snapshot) return parseSnapshotObject(obj.snapshot)
     if (obj.job && obj.job.snapshot) return parseSnapshotObject(obj.job.snapshot)
     if (obj.data && typeof obj.data === "object") return parseSnapshotObject(obj.data)
@@ -114,36 +139,83 @@ function parseEventLine(line) {
   try {
     var obj = JSON.parse(String(line || ""))
     if (!obj || typeof obj !== "object") return null
-    if (obj.event === "runtime.state" && obj.data) {
+    var ev = String(obj.event || "")
+    // cliamp v3 topics: state, player, queue, settings, job
+    if ((ev === "state" || ev === "player" || ev === "settings") && obj.data) {
       return { kind: "state", snapshot: parseSnapshotObject(obj.data) }
     }
-    if (obj.event === "runtime.playlist") {
-      return { kind: "playlist" }
+    if (ev === "queue") {
+      return { kind: "playlist", snapshot: obj.data ? parseSnapshotObject(obj.data) : null }
+    }
+    // legacy cliamp v2 topics
+    if (ev === "runtime.state" && obj.data) {
+      return { kind: "state", snapshot: parseSnapshotObject(obj.data) }
+    }
+    if (ev === "runtime.playlist") {
+      return { kind: "playlist", snapshot: null }
     }
   } catch (e) {}
   return null
 }
 
-function parseJobPayload(raw) {
+function parseErrorText(raw) {
+  var s = String(raw || "").trim()
+  if (!s) return ""
   try {
-    var obj = JSON.parse(String(raw || ""))
+    var obj = JSON.parse(s)
+    if (obj && typeof obj === "object") {
+      if (obj.message) return cleanText(obj.message, 140)
+      if (obj.error && obj.error.message) return cleanText(obj.error.message, 140)
+    }
+  } catch (e) {}
+  return cleanText(s, 140)
+}
+
+function parseJobPayload(raw, errRaw) {
+  var text = String(raw || "").trim()
+  if (!text) {
+    var errMsg = parseErrorText(errRaw)
+    return { ok: false, error: errMsg || "No response from cliamp" }
+  }
+  try {
+    var obj = JSON.parse(text)
     if (!obj || typeof obj !== "object") return { ok: false, error: "Invalid response" }
+    // cliamp v3 error object: { code, message }
+    if (obj.code && obj.message && obj.ok !== true) {
+      return { ok: false, error: cleanText(obj.message, 140) }
+    }
+    // legacy cliamp v2 envelope
     if (obj.ok === false) {
       var topErr = obj.error && obj.error.message ? obj.error.message : "Request failed"
       return { ok: false, error: cleanText(topErr, 140) }
     }
-    var job = obj.job || {}
-    if (job.state === "failed") {
-      var jobErr = job.error && job.error.message ? job.error.message : "Operation failed"
-      return { ok: false, error: cleanText(jobErr, 140) }
+    if (obj.job && typeof obj.job === "object") {
+      var job = obj.job
+      if (job.state === "failed") {
+        var jobErr = job.error && job.error.message ? job.error.message : "Operation failed"
+        return { ok: false, error: cleanText(jobErr, 140) }
+      }
+      return {
+        ok: true,
+        result: job.result || {},
+        snapshot: job.snapshot ? parseSnapshotObject(job.snapshot) : null
+      }
+    }
+    // cliamp v3 direct result object (methods with returns_state include obj.state)
+    var snap = null
+    if (obj.state && typeof obj.state === "object" && obj.state.player) {
+      snap = parseSnapshotObject(obj.state)
+    } else if (obj.player && typeof obj.player === "object") {
+      snap = parseSnapshotObject(obj)
     }
     return {
       ok: true,
-      result: job.result || {},
-      snapshot: job.snapshot ? parseSnapshotObject(job.snapshot) : null
+      result: obj,
+      snapshot: snap
     }
   } catch (e) {
-    return { ok: false, error: "Could not parse cliamp response" }
+    var fallbackErr = parseErrorText(errRaw)
+    return { ok: false, error: fallbackErr || "Could not parse cliamp response" }
   }
 }
 
@@ -154,7 +226,9 @@ function radioEntryKind(id) {
 }
 
 function parsePlaylists(result, providerKey) {
-  var src = (result && Array.isArray(result.playlists)) ? result.playlists : []
+  var src = (result && Array.isArray(result.items))
+    ? result.items
+    : ((result && Array.isArray(result.playlists)) ? result.playlists : [])
   var items = []
   var count = Math.min(src.length, MAX_ITEMS)
   for (var i = 0; i < count; i++) {
@@ -194,18 +268,21 @@ function trackSubtitle(t, providerKey) {
   }
   var pieces = []
   if (t.artist) pieces.push(cleanText(t.artist, 60))
+  var dur = t.duration !== undefined ? t.duration : t.duration_secs
   if (t.provider_meta && t.provider_meta.kind === "album") {
     if (t.year && Number(t.year) > 0) pieces.push(String(t.year))
-  } else if (t.duration_secs && Number(t.duration_secs) > 0) {
-    pieces.push(formatTime(Number(t.duration_secs)))
-  } else if (t.realtime === true) {
+  } else if (dur && Number(dur) > 0) {
+    pieces.push(formatTime(Number(dur)))
+  } else if (t.live === true || t.realtime === true) {
     pieces.push("LIVE")
   }
   return pieces.join(" · ")
 }
 
 function parseTracks(result, providerKey, playlistId) {
-  var src = (result && Array.isArray(result.tracks)) ? result.tracks : []
+  var src = (result && Array.isArray(result.items))
+    ? result.items
+    : ((result && Array.isArray(result.tracks)) ? result.tracks : [])
   var items = []
   var count = Math.min(src.length, MAX_ITEMS)
   for (var i = 0; i < count; i++) {
@@ -221,7 +298,7 @@ function parseTracks(result, providerKey, playlistId) {
       title: cleanText(t.title || t.path || "Untitled", 120),
       subtitle: trackSubtitle(t, providerKey),
       index: i,
-      bookmarked: t.bookmark === true,
+      bookmarked: t.favorite === true || t.bookmark === true,
       isStream: t.stream === true,
       rawTrack: t
     })
@@ -230,7 +307,9 @@ function parseTracks(result, providerKey, playlistId) {
 }
 
 function parseQueue(result) {
-  var src = (result && Array.isArray(result.tracks)) ? result.tracks : []
+  var src = (result && Array.isArray(result.items))
+    ? result.items
+    : ((result && Array.isArray(result.tracks)) ? result.tracks : [])
   var activeIdx = isFinite(Number(result && result.index)) ? Number(result.index) : -1
   var items = []
   var count = Math.min(src.length, MAX_ITEMS)
@@ -241,8 +320,9 @@ function parseQueue(result) {
     if (!sub && t.provider_meta && t.provider_meta["radio.state"]) {
       sub = cleanText(t.provider_meta["radio.state"], 40)
     }
-    if (t.duration_secs && Number(t.duration_secs) > 0) {
-      sub = sub ? (sub + " · " + formatTime(Number(t.duration_secs))) : formatTime(Number(t.duration_secs))
+    var dur = t.duration !== undefined ? t.duration : t.duration_secs
+    if (dur && Number(dur) > 0) {
+      sub = sub ? (sub + " · " + formatTime(Number(dur))) : formatTime(Number(dur))
     }
     items.push({
       kind: "queueTrack",
@@ -251,7 +331,7 @@ function parseQueue(result) {
       subtitle: sub,
       index: i,
       active: i === activeIdx,
-      bookmarked: t.bookmark === true
+      bookmarked: t.favorite === true || t.bookmark === true
     })
   }
   return items

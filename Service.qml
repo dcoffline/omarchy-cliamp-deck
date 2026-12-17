@@ -55,16 +55,17 @@ Item {
   // ---- Live event subscription (zero polling while connected) ----
   Process {
     id: eventProc
-    command: [root.resolvedBin, "remote", "events", "runtime.state", "runtime.playlist"]
+    command: [root.resolvedBin, "remote", "events", "state", "queue"]
     running: true
     stdout: SplitParser {
       splitMarker: "\n"
       onRead: function(line) {
         var ev = Model.parseEventLine(line)
         if (!ev) return
-        if (ev.kind === "state" && ev.snapshot) {
+        if (ev.snapshot) {
           root.applySnapshot(ev.snapshot)
-        } else if (ev.kind === "playlist" && root.panelOpen && root.activeTab === "queue") {
+        }
+        if (ev.kind === "playlist" && root.panelOpen && root.activeTab === "queue") {
           root.loadQueue()
         }
       }
@@ -158,13 +159,21 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var res = Model.parseJobPayload(text)
+        if (String(text || "").trim().length === 0) return
+        var res = Model.parseJobPayload(text, "")
         if (res.ok) {
           if (res.snapshot) root.applySnapshot(res.snapshot)
           root.errorMessage = ""
         } else if (res.error) {
           root.errorMessage = res.error
         }
+      }
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var msg = Model.parseErrorText(text)
+        if (msg.length > 0) root.errorMessage = msg
       }
     }
     onExited: {
@@ -184,7 +193,6 @@ Item {
       cmd.push("--params")
       cmd.push(JSON.stringify(params))
     }
-    cmd.push("--wait")
     if (actionProc.running) {
       if (_actionQueue.length >= 2) _actionQueue.pop()
       _actionQueue.push(cmd)
@@ -194,32 +202,28 @@ Item {
     }
   }
 
-  function togglePlayPause() { runOp("toggle", {}) }
-  function nextTrack() { runOp("next", {}) }
-  function prevTrack() { runOp("prev", {}) }
-  function stopPlayback() { runOp("stop", {}) }
-  function toggleShuffle() { runOp("shuffle", { name: "toggle" }) }
-  function cycleRepeat() { runOp("repeat", { name: "cycle" }) }
+  function togglePlayPause() { runOp("player.toggle", null) }
+  function nextTrack() { runOp("player.next", null) }
+  function prevTrack() { runOp("player.prev", null) }
+  function stopPlayback() { runOp("player.stop", null) }
+  function toggleShuffle() { runOp("queue.shuffle", null) }
+  function cycleRepeat() { runOp("queue.repeat", null) }
 
   function setVolumeDb(db) {
     var clamped = Math.max(Model.VOL_MIN_DB, Math.min(Model.VOL_MAX_DB, Math.round(Number(db) || 0)))
-    runOp("volume", { value: clamped })
+    runOp("player.volume", { db: clamped })
   }
 
   function seekAbsolute(sec) {
     if (!seekable) return
     var target = Math.max(0, Math.min(durationSec, Number(sec) || 0))
     positionSec = target
-    runOp("seek.absolute", { value: target })
+    runOp("player.seek", { position: target })
   }
 
   function toggleCurrentFavorite() {
     if (!snapshot.rawTrack) return
-    var prov = "radio"
-    var p = String(snapshot.path || "")
-    if (p.indexOf("spotify:") === 0) prov = "spotify"
-    else if (p.indexOf("youtube.com") >= 0 || p.indexOf("youtu.be") >= 0 || p.indexOf("music.youtube.com") >= 0) prov = "ytmusic"
-    runOp("playlist.bookmark", { provider: prov, track: snapshot.rawTrack })
+    runOp("track.favorite", null)
   }
 
   function toggleItemFavorite(item) {
@@ -232,7 +236,7 @@ Item {
       return
     }
     if (item.rawTrack) {
-      runOp("playlist.bookmark", { provider: item.provider || activeTab, track: item.rawTrack })
+      runOp("track.favorite", { track: item.rawTrack })
       var next = browseItems.slice()
       for (var i = 0; i < next.length; i++) {
         if (next[i].id === item.id) {
@@ -254,29 +258,29 @@ Item {
       return
     }
     if (item.kind === "radioStation") {
-      runOp("provider.load", { provider: "radio", playlist: item.id })
+      runOp("queue.load", { provider: "radio", playlist: item.id })
       return
     }
     if (item.kind === "playlist") {
-      runOp("provider.load", { provider: item.provider, playlist: item.id })
+      runOp("queue.load", { provider: item.provider, playlist: item.id })
       return
     }
     if (item.kind === "album") {
-      runOp("provider.load_album", { provider: item.provider, album: item.id })
+      runOp("queue.load", { provider: item.provider, album: item.id })
       return
     }
     if (item.kind === "track") {
       if (item.playlistId && !inSearchMode) {
-        runOp("provider.load", { provider: item.provider, playlist: item.playlistId, index: item.index })
+        runOp("queue.load", { provider: item.provider, playlist: item.playlistId, index: item.index })
       } else if (item.rawTrack) {
-        runOp("track.play", { track: item.rawTrack })
+        runOp("queue.add", { tracks: [item.rawTrack], play: true })
       }
     }
   }
 
   function playDrilledPlaylist() {
     if (!drillPlaylistId) return
-    runOp("provider.load", { provider: activeTab, playlist: drillPlaylistId })
+    runOp("queue.load", { provider: activeTab, playlist: drillPlaylistId })
   }
 
   // ---- Browse / Search calls ----
@@ -289,16 +293,25 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         if (root._activeBrowseSeq !== root._browseSeq) return
+        var kind = root._pendingBrowseKind
+        var prov = root._pendingBrowseProvider
+
+        // In cliamp v3, provider.catalog loads catalog pages and returns { added, total };
+        // follow up with provider.playlists to list the loaded stations and regions.
+        if (kind === "radioCatalog") {
+          root._startBrowse("root", "radio", "", "provider.playlists", { provider: "radio", offset: 0, limit: 100 })
+          return
+        }
+
         root.busyLoading = false
-        var res = Model.parseJobPayload(text)
+        if (String(text || "").trim().length === 0) return
+        var res = Model.parseJobPayload(text, "")
         if (!res.ok) {
           root.errorMessage = res.error || "Browse failed"
           return
         }
         root.errorMessage = ""
         if (res.snapshot) root.applySnapshot(res.snapshot)
-        var kind = root._pendingBrowseKind
-        var prov = root._pendingBrowseProvider
         if (kind === "queue") {
           root.queueItems = Model.parseQueue(res.result)
           root.browseItems = root._filterQueue(root.queueItems, root.searchQuery)
@@ -315,8 +328,25 @@ Item {
         }
       }
     }
-    onExited: {
-      if (root._activeBrowseSeq === root._browseSeq) root.busyLoading = false
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root._activeBrowseSeq !== root._browseSeq) return
+        var msg = Model.parseErrorText(text)
+        if (msg.length > 0 && root._pendingBrowseKind !== "radioCatalog") {
+          root.errorMessage = msg
+        }
+      }
+    }
+    onExited: function(exitCode) {
+      if (root._activeBrowseSeq !== root._browseSeq) return
+      if (root._pendingBrowseKind === "radioCatalog" && exitCode !== 0) {
+        root._startBrowse("root", "radio", "", "provider.playlists", { provider: "radio", offset: 0, limit: 100 })
+        return
+      }
+      if (root._pendingBrowseKind !== "radioCatalog") {
+        root.busyLoading = false
+      }
     }
   }
 
@@ -330,11 +360,12 @@ Item {
     errorMessage = ""
 
     if (browseProc.running) browseProc.running = false
-    browseProc.command = [
-      root.resolvedBin, "remote", "call", op,
-      "--params", JSON.stringify(params || {}),
-      "--wait"
-    ]
+    var cmd = [root.resolvedBin, "remote", "call", op]
+    if (params !== undefined && params !== null) {
+      cmd.push("--params")
+      cmd.push(JSON.stringify(params))
+    }
+    browseProc.command = cmd
     browseProc.running = true
   }
 
@@ -377,7 +408,7 @@ Item {
     }
     browseItems = []
     if (activeTab === "radio") {
-      _startBrowse("root", "radio", "", "provider.catalog", { provider: "radio", offset: 0, limit: 60 })
+      _startBrowse("radioCatalog", "radio", "", "provider.catalog", { provider: "radio", offset: 0, limit: 60 })
     } else {
       _startBrowse("root", activeTab, "", "provider.playlists", { provider: activeTab, offset: 0, limit: 100 })
     }
